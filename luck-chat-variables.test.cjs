@@ -5,6 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, 'luck-chat-variables.user.js'), 'utf8');
+const recentLootKey = 'thulium.luck-chat-variables.recent-loot';
 
 // Minimal DOM/event fixture. The input has React-style value tracking so using
 // the ordinary JS setter would make the simulated game miss the changed text.
@@ -87,6 +88,7 @@ function setup({ titleText = '123.4 EPH2h 08m', initial = '', selection, hiddenT
         body: { appendChild: node => notices.push(node) },
         createElement: tag => new Element(tag),
         querySelector: () => input,
+        querySelectorAll: () => [],
         addEventListener(type, listener, capture) {
             assert.equal(capture, true);
             listeners.set(type, [...(listeners.get(type) ?? []), listener]);
@@ -97,7 +99,11 @@ function setup({ titleText = '123.4 EPH2h 08m', initial = '', selection, hiddenT
     }
     const context = vm.createContext({
         document, Element, HTMLInputElement,
-        localStorage: { getItem: key => storage[key] ?? null, setItem: (key, value) => { storage[key] = value; } },
+        localStorage: {
+            getItem: key => storage[key] ?? null,
+            setItem: (key, value) => { storage[key] = value; },
+            removeItem: key => { delete storage[key]; },
+        },
         Event: class { constructor(type) { this.type = type; this.isTrusted = false; } },
         queueMicrotask: callback => microtasks.push(callback),
         setTimeout(callback, delay) {
@@ -108,7 +114,8 @@ function setup({ titleText = '123.4 EPH2h 08m', initial = '', selection, hiddenT
     });
     vm.runInContext(source.replace('    observeBattleData();', `
     globalThis.teamApi = { summarizeTeam, receiveBattleData, getBattle: () => battle,
-        fillTeamChat, teamValues, teamText, teamPriceReader, observeBattleData, addTeamToggle, addTeamFormat };
+        getHistory: () => history, recentBattle, fillTeamChat, teamValues, teamText, teamPriceReader,
+        observeBattleData, addTeamToggle, addTeamFormat };
     observeBattleData();`), context);
 
     // Same ordering as the supplied plugin's ChatPanel.insertToInput:
@@ -365,10 +372,10 @@ test('uses a separate saved team template and preserves selected chat text bound
     assert.equal(env.notices.length, 1);
 });
 
-test('switches a group overview to team stats, shares its template, and restores the individual cards', () => {
-    const storage = { lll_data: JSON.stringify({
+function overviewFixture({ enabled = true, at = new Date(2026, 3, 4, 9, 5).getTime(), runHours = 1 } = {}) {
+    const storage = { [recentLootKey]: enabled ? '1' : null, lll_data: JSON.stringify({
         marketData: { market: { [coin]: { 0: { bid: 1, ask: 1 } } } },
-        config: { battleDrop: { ui: { overviewInsertToChatAction: 'ctrlClick', overviewUseLegacyUi: false,
+        config: { battleDrop: { ui: { overviewInsertToChatAction: 'ctrlClick', overviewMsgFmt: '个人 {income} {time}', overviewUseLegacyUi: false,
             overviewItemMinRarity: -1, overviewShowXpPerDay: true, overviewShowDeathCount: true } } },
     }), 'thulium.luck-chat-variables.team-format': '组队 {income} {luck}' };
     const env = setup({storage});
@@ -378,7 +385,8 @@ test('switches a group overview to team stats, shares its template, and restores
         player.totalSkillExperienceMap = { '/skills/melee': 100 };
         player.deathCount = 1;
     }
-    const battleMessage = { type: 'new_battle', combatStartTime: new Date(Date.now() - 3600000).toISOString(),
+    env.context.Date = class extends Date { static now() { return at; } };
+    const battleMessage = { type: 'new_battle', combatStartTime: new Date(at - runHours * 3600000).toISOString(),
         battleId: 2, players: snapshot.players };
     const emitBattle = data => env.team.receiveBattleData({ data: JSON.stringify(data) });
     emitBattle({ type: 'init_client_data', ...client });
@@ -389,7 +397,7 @@ test('switches a group overview to team stats, shares its template, and restores
         get firstElementChild() { return children[0]; },
         closest() { return null; },
         querySelector(selector) {
-            if (selector === '[data-thulium-team-toggle]') return this.children.find(node => 'thuliumTeamToggle' in node.dataset);
+            if (selector === '[data-thulium-period-toolbar]') return this.children.find(node => 'thuliumPeriodToolbar' in node.dataset);
             if (selector === 'table') return this.children.find(node => node.tagName === 'table')
                 ?? this.children.map(node => node.querySelector?.(selector)).find(Boolean);
             return null;
@@ -398,6 +406,7 @@ test('switches a group overview to team stats, shares its template, and restores
             return selector === '.lll_div_cardTitle' ? this.children : [];
         },
         addEventListener(type, listener) { this[type] = listener; },
+        focus() {},
         setAttribute(name, value) { this.attributes[name] = value; },
         prepend(node) { children.unshift(node); },
         append(...nodes) { children.push(...nodes); },
@@ -409,22 +418,83 @@ test('switches a group overview to team stats, shares its template, and restores
     const getInput = env.context.document.querySelector;
     env.context.document.querySelector = s => s.startsWith('[class*="Chat_chatInputContainer"]') ? getInput() : null;
     env.context.window = { innerWidth: 1200 };
+    return { env, makeNode, storage, settings, snapshot, emitBattle, battleMessage };
+}
+
+test('keeps the original solo panel and team switch without recording or opening IndexedDB by default', () => {
+    const { env, makeNode, emitBattle, battleMessage } = overviewFixture({ enabled: false });
+    let opens = 0;
+    env.context.indexedDB = { open() { opens++; } };
+    emitBattle(battleMessage);
+    assert.equal(env.team.getHistory(), undefined);
+    assert.equal(opens, 0);
+    const solo = makeNode('div', [makeNode('div', [{ textContent: 'A' }])]);
+    env.team.addTeamToggle(solo);
+    assert.equal(solo.children.length, 1);
+    const group = makeNode('div', [makeNode('div', [{ textContent: 'A' }, { textContent: 'B' }])]);
+    env.team.addTeamToggle(group);
+    const toolbar = group.firstElementChild;
+    assert.equal(toolbar.children.length, 1);
+    toolbar.firstElementChild.click();
+    group.querySelector('table').click({ type: 'click', ctrlKey: true });
+    assert.equal(env.input.value, '组队 2 87.50%');
+});
+
+test('restarting on the same map with the same team isolates loot even when the action ID is reused', async () => {
+    const at = new Date(2026, 3, 4, 14, 0).getTime();
+    for (const reuseId of [true, false]) {
+        const { env, emitBattle, battleMessage, snapshot } = overviewFixture({ at, runHours: 4 });
+        const oldHistory = env.team.getHistory();
+        await oldHistory.ready;
+        const action = snapshot.action;
+        emitBattle({ type: 'actions_updated', endCharacterActions: [{ ...action, isDone: true }] });
+        assert.equal(env.team.getBattle(), null);
+        emitBattle({ type: 'actions_updated', endCharacterActions: [{ ...action, id: reuseId ? action.id : action.id + 1 }] });
+
+        const start = at + 1000;
+        const now = start + 10 * 60000;
+        env.context.Date = class extends Date { static now() { return now; } };
+        emitBattle({ ...battleMessage, combatStartTime: new Date(start).toISOString(),
+            players: [fighter('A', 7), fighter('B', 2)] });
+        const current = env.team.getHistory();
+        await current.ready;
+        assert.notEqual(current.run, oldHistory.run);
+        assert.deepEqual([...current.checkpoints.values()].map(point => point.at), [now]);
+        const recent = env.team.recentBattle(env.team.getBattle(), 1, current.checkpoints.values());
+        assert.equal(recent.start, start);
+        assert.equal(recent.duration, 600);
+        assert.equal(recent.players[0].totalLootMap[coin].count, 7);
+        assert.equal(recent.players[1].totalLootMap[coin].count, 2);
+    }
+});
+
+test('switches views and periods, and shares the stats displayed for the current period', async () => {
+    const { env, makeNode, storage, settings, snapshot, emitBattle } = overviewFixture();
     const solo = makeNode('div', [{ textContent: 'A' }]);
     const soloPanel = makeNode('div', [solo]);
     env.team.addTeamToggle(soloPanel);
-    assert.deepEqual(soloPanel.children, [solo]);
+    assert.equal(soloPanel.children[0].children[0].tagName, 'label');
+    assert.equal(soloPanel.firstElementChild.children.at(-1).textContent, '需保持游戏页面开启才能记录掉落');
+    assert.equal(soloPanel.children[1], solo);
 
     const individualCards = makeNode('div', snapshot.players.map(player => ({ textContent: player.character.name })));
     individualCards.style.display = 'flex';
     const overview = makeNode('div', [individualCards]);
     env.team.addTeamToggle(overview);
     env.team.addTeamToggle(overview);
-    const [toggle, individuals, teamCard] = overview.children;
+    const [toolbar, individuals, results] = overview.children;
+    const [toggle, periodLabel, custom] = toolbar.children;
+    assert.equal(toolbar.children.at(-1).textContent, '需保持游戏页面开启才能记录掉落');
+    const select = periodLabel.firstElementChild;
     assert.equal(overview.children.length, 3);
     assert.equal(individuals, individualCards);
+    assert.equal(select.value, '0');
+    assert.equal(select.children.length, 26);
+    assert.equal(select.children.at(-2).value, '24');
     toggle.click();
     assert.equal(individuals.style.display, 'none');
-    assert.equal(teamCard.style.display, 'flex');
+    assert.equal(results.hidden, false);
+    const teamCard = results.firstElementChild.firstElementChild.firstElementChild;
     const table = teamCard.querySelector('table');
     assert.equal(table.children[0].children[1].children[0].textContent, '87.50');
     assert.equal(table.children[0].children[2].textContent, '%');
@@ -450,39 +520,149 @@ test('switches a group overview to team stats, shares its template, and restores
     storage.lll_data = JSON.stringify(settings);
     const legacyOverview = makeNode('div', [makeNode('div', snapshot.players.map(player => ({ textContent: player.character.name })))]);
     env.team.addTeamToggle(legacyOverview);
-    legacyOverview.firstElementChild.click();
+    legacyOverview.firstElementChild.firstElementChild.click();
     const legacyTable = legacyOverview.querySelector('table');
     assert.ok(legacyTable.children[0].children[0].children.includes('总计价值:\u2009'));
     assert.ok(legacyTable.children[2].children[0].children.includes('全队运气:\u2009'));
     assert.ok(legacyTable.children[3].children[0].children[0].className === 'lll_separator');
     assert.ok(legacyTable.children.every(row => !row.children[0].children.includes('标准差:\u2009')));
 
+    toggle.click();
+    select.value = 'custom';
+    select.change();
+    assert.equal(custom.hidden, false);
+    const [customHours, apply] = custom.children;
+    customHours.value = '25';
+    apply.click();
+    assert.match(env.notices[0].textContent, /1 到 24/);
+    assert.equal(results.hidden, true);
+    customHours.value = '1.5';
+    apply.click();
+    await env.team.getHistory().ready;
+    assert.equal(results.hidden, false);
+    assert.equal(results.firstElementChild.firstElementChild.textContent, '08:05 至今 · 1h 00m · 1.0 EPH');
+    const periodTable = results.querySelector('table');
+    env.input.value = '';
+    env.input.setSelectionRange(0, 0);
+    periodTable.dblclick({type: 'dblclick'});
+    const suffix = ' 【统计时段：08:05 至今，共计1小时0分钟】';
+    assert.equal(env.input.value, '个人 1 1h 00m' + suffix);
+    toggle.click();
+    await env.team.getHistory().ready;
+    assert.notEqual(results.querySelector('table'), periodTable);
+    env.input.value = '';
+    env.input.setSelectionRange(0, 0);
+    results.querySelector('table').dblclick({ type: 'dblclick' });
+    assert.equal(env.input.value, '组队 2 87.50%' + suffix);
+    select.value = '0';
+    select.change();
+    assert.equal(results.firstElementChild.children.length, 1);
+    assert.ok(results.querySelector('table'));
+    env.input.value = '';
+    env.input.setSelectionRange(0, 0);
+    results.querySelector('table').dblclick({ type: 'dblclick' });
+    assert.equal(env.input.value, '组队 2 87.50%');
+    const beforeActionChange = env.received.length;
     emitBattle({ type: 'actions_updated', endCharacterActions: [{ ...snapshot.action, isDone: true }] });
     table.dblclick({type: 'dblclick'});
-    assert.equal(env.received.length, 2);
-    assert.match(env.notices[0].textContent, /暂未取得/);
+    assert.equal(env.received.length, beforeActionChange);
+    assert.match(env.notices.at(-1).textContent, /暂未取得/);
     toggle.click();
     assert.equal(individuals.style.display, 'flex');
-    assert.equal(teamCard.style.display, 'none');
+    assert.equal(results.hidden, true);
     assert.equal(toggle.attributes['aria-pressed'], 'false');
 });
 
-test('adds a persistent format field beside the original battle format only', () => {
+test('shows and shares the actual partial interval across midnight, preserving surrounding chat text', async () => {
+    const at = new Date(2026, 3, 4, 0, 5, 20).getTime();
+    const { env, makeNode, emitBattle, battleMessage } = overviewFixture({ at, runHours: 4 });
+    const history = env.team.getHistory();
+    await history.ready;
+    const baseline = [...history.checkpoints.values()][0];
+    const start = at - 11 * 60000 - 19000;
+    history.checkpoints.set(Math.floor(start / 60000), { ...baseline, at: start });
+    const players = battleMessage.players.map((player, index) => ({ ...player, ...fighter(player.character.name, 3 - index) }));
+    emitBattle({ ...battleMessage, battleId: 4, players });
+    const panel = makeNode('div', [makeNode('div', [{ textContent: 'A' }, { textContent: 'B' }])]);
+    env.team.addTeamToggle(panel);
+    const [toggle, period] = panel.firstElementChild.children;
+    const select = period.firstElementChild;
+    select.value = '1';
+    select.change();
+    await history.ready;
+    const status = panel.children.at(-1).firstElementChild.firstElementChild;
+    assert.equal(status.textContent, '23:54 至今 · 0h 11m · 10.6 EPH');
+    assert.equal(status.firstElementChild.textContent, '记录未覆盖整个所选时段');
+    const suffix = ' 【统计时段：23:54 至今，共计0小时11分钟】';
+    env.input.value = '前[旧]后';
+    env.input.setSelectionRange(1, 4);
+    panel.querySelector('table').click({ type: 'click', ctrlKey: true });
+    assert.equal(env.input.value, '前个人 2 0h 11m' + suffix + '后');
+    assert.equal(env.input.selectionStart, env.input.value.length - 1);
+    toggle.click();
+    await history.ready;
+    env.input.setSelectionRange(0, env.input.value.length);
+    panel.querySelector('table').click({ type: 'click', ctrlKey: true });
+    assert.match(env.input.value, /^组队 3 /);
+    assert.ok(env.input.value.endsWith(suffix));
+    assert.equal(env.received.length, 2);
+});
+
+test('uses the first checkpoint inside the time window and excludes earlier loot and bosses', () => {
+    const env = setup();
+    const { snapshot, client } = battleFixture([fighter('A', 15), fighter('B', 0)], 10);
+    const now = 10_000_000;
+    Object.assign(snapshot, { at: now, start: now - 7200000 });
+    snapshot.players[0].totalSkillExperienceMap = { attack: 120 };
+    snapshot.players[0].deathCount = 4;
+    const checkpoint = (age, waves, coins) => ({
+        at: now - age, waves, players: { A: { loot: { [coin]: coins }, xp: { attack: 70 }, deaths: 1 },
+            B: { loot: {}, xp: {}, deaths: 0 } },
+    });
+    const before = checkpoint(3610000, 6, 3);
+    const baseline = checkpoint(3500000, 8, 10);
+    assert.equal(env.team.recentBattle(snapshot, 1, [before]), null);
+    assert.equal(env.team.recentBattle(snapshot, 2, []), snapshot);
+    const sliced = env.team.recentBattle(snapshot, 1, [checkpoint(3000000, 9, 11), before, baseline]);
+    assert.equal(sliced.start, baseline.at);
+    assert.equal(snapshot.start, now - 7200000);
+    assert.equal(sliced.duration, 3500);
+    assert.equal(sliced.waveOffset, 8);
+    assert.equal(sliced.waves, 2);
+    assert.equal(sliced.players[0].totalLootMap[coin].count, 5);
+    assert.equal(sliced.players[0].totalSkillExperienceMap.attack, 50);
+    assert.equal(sliced.players[0].deathCount, 3);
+    assert.equal(snapshot.players[0].totalLootMap[coin].count, 15);
+    const fight = client.actionDetailMap[fightHrid].combatZoneInfo.fightInfo;
+    fight.battlesPerBoss = 5;
+    fight.bossSpawns = [{ combatMonsterHrid: 'boss' }];
+    client.combatMonsterDetailMap.boss = { dropTable: [{ itemHrid: coin, minCount: 20, maxCount: 20, dropRate: 1 }] };
+    const stats = env.team.summarizeTeam({ ...sliced, players: sliced.players.slice(0, 1), partySize: 2 }, client, () => 1);
+    assert.equal(stats.income, 5);
+    assert.equal(stats.expected, 10.5);
+});
+
+test('adds a separate team format and a persistent opt-in at the bottom of battle settings only', async () => {
     const storage = {};
     const env = setup({storage});
     env.context.document.createElement = tagName => ({
         tagName, dataset: {}, style: {}, children: [],
         append(...nodes) { this.children.push(...nodes); },
+        prepend(node) { this.children.unshift(node); },
+        setAttribute(name, value) { this[name] = value; },
         addEventListener(type, callback) { this[type] = callback; },
     });
     const rows = [];
+    const bottom = [];
     const original = { value: 'original', style: { cssText: 'width:250px;height:100px;' }, closest: () => ({ after: row => rows.push(row) }) };
     const panel = {
         querySelector(s) { return s === 'textarea.lll_input' ? original : rows.at(-1); },
         querySelectorAll() { return []; },
+        append(node) { bottom.push(node); },
     };
     env.team.addTeamFormat(panel);
     assert.equal(rows.length, 0);
+    assert.equal(bottom.length, 0);
     panel.querySelectorAll = () => [{ querySelector: () => ({}) }];
     env.team.addTeamFormat(panel);
     env.team.addTeamFormat(panel);
@@ -495,4 +675,34 @@ test('adds a persistent format field beside the original battle format only', ()
     input.input();
     assert.equal(storage['thulium.luck-chat-variables.team-format'], '全队 {eph}');
     assert.equal(original.value, 'original');
+    assert.equal(bottom.length, 1);
+    const [row, hint, reminder] = bottom[0].children;
+    const [label, checkbox] = row.children;
+    assert.equal(label.textContent, '开启最近掉落数据统计');
+    assert.equal(checkbox.type, 'checkbox');
+    assert.equal(checkbox.checked, false);
+    assert.match(hint.textContent, /持续记录.*掉落运气.*额外存储空间.*保持关闭/s);
+    assert.equal(reminder.textContent, '需保持游戏页面开启才能记录掉落');
+    const { snapshot } = battleFixture([fighter('A', 1)]);
+    const emit = data => env.team.receiveBattleData({ data: JSON.stringify(data) });
+    const nextBattle = () => emit({ type: 'new_battle', combatStartTime: new Date(Date.now() - 5000).toISOString(),
+        battleId: 2, players: snapshot.players });
+    emit({ type: 'init_character_data', characterActions: [snapshot.action] });
+    nextBattle();
+    assert.equal(env.team.getHistory(), undefined);
+    checkbox.checked = true;
+    checkbox.change();
+    assert.equal(storage[recentLootKey], '1');
+    nextBattle();
+    await env.team.getHistory().ready;
+    assert.equal(env.team.getHistory().checkpoints.size, 1);
+    rows.length = bottom.length = 0;
+    env.team.addTeamFormat(panel);
+    const reopened = bottom[0].children[0].children[1];
+    assert.equal(reopened.checked, true);
+    reopened.checked = false;
+    reopened.change();
+    assert.equal(storage[recentLootKey], undefined);
+    nextBattle();
+    assert.equal(env.team.getHistory(), undefined);
 });

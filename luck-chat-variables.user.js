@@ -2,10 +2,10 @@
 // @name         银河奶牛放置 - 康康运气消息扩展
 // @namespace    Thulium/mwi-luck-chat-variables
 // @author       Thulium
-// @version      0.2.0
+// @version      0.3.0
 // @license      MIT
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23424d8e%22%2F%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22white%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%2219%22%2F%3E%3Cpath%20d%3D%22M32%2020v12l10%206%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E
-// @description  为康康运气补充全队掉落和运气概览、组队消息格式，以及 EPH 和战斗时长变量。需先安装康康运气－修复版。
+// @description  为康康运气增加全队概览、最近 1～24 小时掉落统计和组队消息格式，支持分享 EPH 和战斗时长。需先安装康康运气－修复版。
 // @homepageURL  https://github.com/HustThulium/mwi-luck-chat-variables
 // @supportURL   https://github.com/HustThulium/mwi-luck-chat-variables/issues
 // @updateURL    https://github.com/HustThulium/mwi-luck-chat-variables/releases/latest/download/luck-chat-variables.user.js
@@ -28,6 +28,11 @@
     const OVERVIEW_SELECTOR = '#lll_battle_overviewPanel';
     const SETTINGS_SELECTOR = '.lll_div_settingPanelContent';
     const TEAM_FORMAT_KEY = 'thulium.luck-chat-variables.team-format';
+    const RECENT_LOOT_KEY = 'thulium.luck-chat-variables.recent-loot';
+    const detachOverview = new WeakMap();
+    const HOUR_MS = 3600000;
+    const MAX_PERIOD_HOURS = 24;
+    const CHECKPOINT_MS = 60000;
     const TEAM_TOKENS = /\{([a-zA-Z.]+)\}/g;
     const SERVER_HOST = /^api(?:-test)?\.milkywayidle(?:cn)?\.com$/;
     const BATTLE_MESSAGE = /"type"\s*:\s*"(?:init_client_data|init_character_data|actions_updated|action_completed|new_battle)"/;
@@ -40,6 +45,11 @@
     let clientData;
     let actions = [];
     let battle;
+    let characterKey;
+    let recentLootEnabled = readStorage(RECENT_LOOT_KEY) === '1';
+    let history;
+    let historyDb;
+    let lastCheckpointCleanupHour;
 
     function readStorage(key) {
         try { return localStorage.getItem(key); } catch { return null; }
@@ -55,6 +65,117 @@
             try { return JSON.parse(LZString.decompressFromUTF16(raw)); } catch { /* No cached data. */ }
         }
         return null;
+    }
+
+    function openHistoryDb() {
+        return historyDb ??= new Promise(resolve => {
+            if (typeof indexedDB === 'undefined') return resolve(null);
+            const request = indexedDB.open('thulium.luck-chat-variables', 1);
+            request.onupgradeneeded = () => {
+                const store = request.result.createObjectStore('checkpoints', { keyPath: ['run', 'minute'] });
+                store.createIndex('run', 'run');
+                store.createIndex('minute', 'minute');
+            };
+            request.onerror = request.onblocked = () => resolve(null);
+            request.onsuccess = () => {
+                const db = request.result;
+                db.onversionchange = () => db.close();
+                resolve(db);
+            };
+        }).catch(() => null);
+    }
+
+    function readCheckpoints(record) {
+        return openHistoryDb().then(db => {
+            if (!db || history !== record) return;
+            const store = db.transaction('checkpoints').objectStore('checkpoints');
+            return new Promise(resolve => {
+                const request = store.index('run').getAll(record.run);
+                request.onerror = () => resolve();
+                request.onsuccess = () => {
+                    for (const checkpoint of request.result) {
+                        const current = record.checkpoints.get(checkpoint.minute);
+                        if (!current || checkpoint.at < current.at) record.checkpoints.set(checkpoint.minute, checkpoint);
+                    }
+                    resolve();
+                };
+            });
+        }).catch(() => {});
+    }
+
+    function recordCheckpoint(snapshot) {
+        const minute = Math.floor(snapshot.at / CHECKPOINT_MS);
+        const oldest = Math.floor((snapshot.at - MAX_PERIOD_HOURS * HOUR_MS) / CHECKPOINT_MS);
+        const run = JSON.stringify([characterKey, snapshot.runKey]);
+        if (history?.run !== run) {
+            history = { run, runKey: snapshot.runKey, checkpoints: new Map() };
+            history.ready = readCheckpoints(history);
+        }
+        const record = history;
+        if (record.checkpoints.has(minute)) return;
+        for (const key of record.checkpoints.keys()) if (key < oldest) record.checkpoints.delete(key);
+        const players = Object.create(null);
+        for (const player of snapshot.players) {
+            if (!player?.character?.name || !player.totalLootMap) return;
+            players[player.character.name] = {
+                loot: Object.fromEntries(Object.values(player.totalLootMap)
+                    .filter(item => item?.itemHrid && Number.isFinite(item.count))
+                    .map(item => [item.itemHrid, item.count])),
+                xp: player.totalSkillExperienceMap ?? {},
+                deaths: player.deathCount || 0,
+            };
+        }
+        const checkpoint = { run, minute, at: snapshot.at, waves: snapshot.waves, players };
+        record.checkpoints.set(minute, checkpoint);
+        openHistoryDb().then(db => {
+            if (!db || history !== record) return;
+            const store = db.transaction('checkpoints', 'readwrite').objectStore('checkpoints');
+            const request = store.add(checkpoint);
+            // A reload in the same minute keeps the earlier stored checkpoint.
+            request.onerror = event => event.preventDefault();
+            const hour = Math.floor(snapshot.at / HOUR_MS);
+            if (lastCheckpointCleanupHour === hour) return;
+            lastCheckpointCleanupHour = hour;
+            const expired = store.index('minute').openKeyCursor(IDBKeyRange.upperBound(oldest, true));
+            expired.onsuccess = () => {
+                const cursor = expired.result;
+                if (!cursor) return;
+                store.delete(cursor.primaryKey);
+                cursor.continue();
+            };
+        }).catch(() => {});
+    }
+
+    function recentBattle(snapshot, hours, checkpoints) {
+        const cutoff = snapshot.at - hours * HOUR_MS;
+        if (snapshot.start >= cutoff) return snapshot;
+        let baseline;
+        for (const point of checkpoints) {
+            if (point.at < cutoff || point.at >= snapshot.at || point.waves > snapshot.waves) continue;
+            if (!baseline || point.at < baseline.at) baseline = point;
+        }
+        if (!baseline) return null;
+
+        const players = [];
+        for (const player of snapshot.players) {
+            const previous = Object.hasOwn(baseline.players, player.character.name) && baseline.players[player.character.name];
+            if (!previous || !player.totalLootMap) return null;
+            const loot = new Map(Object.values(player.totalLootMap).filter(item => item?.itemHrid)
+                .map(item => [item.itemHrid, item.count]));
+            const xp = player.totalSkillExperienceMap ?? {};
+            const deaths = player.deathCount || 0;
+            if (Object.entries(previous.loot).some(([hrid, count]) => (loot.get(hrid) ?? 0) < count)
+                || Object.entries(previous.xp).some(([skill, amount]) => (xp[skill] ?? 0) < amount)
+                || deaths < previous.deaths) return null;
+            const totalLootMap = Object.fromEntries([...loot].map(([itemHrid, count]) => [itemHrid, {
+                itemHrid, count: count - (previous.loot[itemHrid] ?? 0),
+            }]));
+            const totalSkillExperienceMap = Object.fromEntries(Object.entries(xp)
+                .map(([skill, amount]) => [skill, amount - (previous.xp[skill] ?? 0)]));
+            players.push({ ...player, totalLootMap, totalSkillExperienceMap, deathCount: deaths - previous.deaths });
+        }
+        return { ...snapshot, players, start: baseline.at, duration: (snapshot.at - baseline.at) / 1000,
+            waveOffset: baseline.waves, waves: snapshot.waves - baseline.waves };
     }
 
     function updateActions(updates) {
@@ -81,6 +202,7 @@
             break;
         case 'init_character_data':
             actions = Array.isArray(message.characterActions) ? message.characterActions : [];
+            characterKey = message.character?.id ?? message.character?.name ?? null;
             battle = null;
             break;
         case 'actions_updated':
@@ -91,7 +213,8 @@
             break;
         case 'new_battle': {
             const start = Date.parse(message.combatStartTime);
-            const duration = (Date.now() - start) / 1000;
+            const at = Date.now();
+            const duration = (at - start) / 1000;
             const waves = (message.battleId || 1) - 1;
             const action = actions[0];
             if (!action?.actionHrid?.startsWith('/actions/combat/') || !Number.isFinite(duration)
@@ -100,8 +223,9 @@
                 break;
             }
             const roster = JSON.stringify(message.players.map(player => player?.character?.name ?? '').sort());
-            const runKey = `${action.id}:${action.actionHrid}:${start}:${roster}`;
-            battle = { action, players: message.players, duration, waves, runKey };
+            const runKey = `${action.id}:${action.actionHrid}:${action.difficultyTier ?? 0}:${start}:${roster}`;
+            battle = { action, players: message.players, duration, waves, runKey, start, at };
+            if (recentLootEnabled) recordCheckpoint(battle);
             break;
         }
         }
@@ -202,7 +326,7 @@
             const unitPrice = price(item.itemHrid);
             return snapshot.players.map(player => {
                 const stats = player.combatDetails.combatStats;
-                const countMultiplier = (1 + (stats.combatDropQuantity || 0)) / snapshot.players.length
+                const countMultiplier = (1 + (stats.combatDropQuantity || 0)) / (snapshot.partySize ?? snapshot.players.length)
                     * (zone.isDungeon ? 5 : 1);
                 const rateMultiplier = 1 + ((isRare ? stats.combatRareFind : stats.combatDropRate) || 0);
                 const rate = Math.min(1, Math.max(0, (item.dropRate + difficulty * (item.dropRatePerDifficultyTier || 0))
@@ -237,7 +361,10 @@
         for (const hrid of [...bosses, ...spawn.spawns.map(monster => monster.combatMonsterHrid)]) {
             if (!addMonster(hrid)) return null;
         }
-        const bossCount = fight.battlesPerBoss > 0 ? Math.floor(snapshot.waves / fight.battlesPerBoss) : 0;
+        const bossInterval = fight.battlesPerBoss;
+        const waveOffset = snapshot.waveOffset ?? 0;
+        const bossCount = bossInterval > 0
+            ? Math.floor((waveOffset + snapshot.waves) / bossInterval) - Math.floor(waveOffset / bossInterval) : 0;
 
         // Each wave picks one shared monster roster for everyone. Build transitions
         // once, with children before parents, and reuse them for means and the CDF.
@@ -457,7 +584,7 @@
     function teamFoodCost(snapshot, price) {
         const edible = readJson('Edible_Tools')?.Combat_Data?.Combat_Player_Data;
         let rate = 0;
-        let estimated = false;
+        let estimated = snapshot.waveOffset !== undefined;
         for (const player of snapshot.players) {
             const food = edible?.[player.character?.name]?.Food_Data?.Statistics;
             if (food?.Time > 0 && food.Food) {
@@ -507,6 +634,18 @@
             xp: '经验', xpTotal: '总计经验', deaths: '死亡次数',
             skills: { attack: '攻击', defense: '防御', intelligence: '智力', melee: '近战', stamina: '耐力', magic: '魔法', ranged: '远程' },
             more: '显示全部掉落',
+            recentLoot: '开启最近掉落数据统计',
+            recentLootHint: '开启后会持续记录掉落，用于计算最近时段的掉落运气。\n记录会占用额外存储空间，无需统计时请保持关闭。',
+            recordingHint: '需保持游戏页面开启才能记录掉落',
+            settingNotSaved: '无法保存最近掉落统计设置，本次更改仅在当前页面生效。',
+            period: '统计时段', all: '全部', recent: hours => `最近 ${hours} 小时`, custom: '自定义…',
+            hours: '小时（1–24）', apply: '应用', invalidHours: '请输入 1 到 24 之间的小时数。',
+            periodUnavailable: '这个时段暂无记录，请稍后重新打开概览。',
+            periodDetails: (start, duration, eph) => `${start} 至今 · ${duration} · ${eph} EPH`,
+            periodSuffix: (start, hours, minutes) => `【统计时段：${start} 至今，共计${hours}小时${minutes}分钟】`,
+            partialPeriod: '记录未覆盖整个所选时段',
+            personalLuck: '当前运气',
+            personalFormat: '总计价值: {income}   每天收入: {income.daily}/d   期望日入: {income.daily.mean}/d   当前运气: {luck}',
             retry: '暂未取得完整的组队战斗或市场数据。请等下一场战斗并重新打开概览。',
             empty: '这轮战斗还没有掉落。', click: 'Ctrl + 单击统计表可填入聊天框', double: '双击统计表可填入聊天框',
             missing: '部分组队变量暂无数据，对应的占位符已保留。',
@@ -518,6 +657,18 @@
             profit: 'Daily Profit', profitMean: 'E[daily profit]', luck: 'Team Luck', luckHint: 'Estimated percentile of total team loot value',
             xp: ' EXP', xpTotal: 'Total EXP', deaths: 'Death Count',
             more: 'Show all drops',
+            recentLoot: 'Track recent loot',
+            recentLootHint: 'Continuously records loot to calculate luck for recent periods. This uses extra browser storage. Leave it off if you do not need these stats.',
+            recordingHint: 'Keep the game tab open to record loot.',
+            settingNotSaved: 'Could not save the recent loot setting. This change only applies to the current page.',
+            period: 'Stats period', all: 'All', recent: hours => `Last ${hours} h`, custom: 'Custom…',
+            hours: 'Hours (1–24)', apply: 'Apply', invalidHours: 'Enter a number of hours between 1 and 24.',
+            periodUnavailable: 'No records yet for this period. Reopen the overview later.',
+            periodDetails: (start, duration, eph) => `Since ${start} · ${duration} · ${eph} EPH`,
+            periodSuffix: (start, hours, minutes) => `[Period: ${start} to now, ${hours}h ${minutes}m total]`,
+            partialPeriod: 'Records cover only part of this period',
+            personalLuck: 'Luck',
+            personalFormat: 'Income: {income}   Daily Income: {income.daily}/d   Expected Daily Income: {income.daily.mean}/d   Luck: {luck}',
             retry: 'Team battle or market data is unavailable. Wait for the next battle and reopen the overview.',
             empty: 'No loot in this run yet.', click: 'Ctrl-click the table to fill the chat box', double: 'Double-click the table to fill the chat box',
             missing: 'Some team variables have no data. Their placeholders were kept.',
@@ -538,12 +689,27 @@
         return Number((number / 1000 ** magnitude).toPrecision(4)) + ' KMBT'[magnitude];
     }
 
+    function battleTiming(snapshot) {
+        const hours = Math.floor(snapshot.duration / 3600);
+        const minutes = Math.floor(snapshot.duration / 60) % 60;
+        const duration = `${hours}h ${String(minutes).padStart(2, '0')}m`;
+        const eph = (3600 * snapshot.waves / snapshot.duration).toFixed(1);
+        return { hours, minutes, duration, eph };
+    }
+
+    function describePeriod(snapshot, locale) {
+        const date = new Date(snapshot.start);
+        const start = [date.getHours(), date.getMinutes()].map(n => String(n).padStart(2, '0')).join(':');
+        const { hours, minutes, duration, eph } = battleTiming(snapshot);
+        return {
+            details: locale.periodDetails(start, duration, eph),
+            suffix: locale.periodSuffix(start, hours, minutes),
+        };
+    }
+
     function teamValues(summary, snapshot) {
         const dailyScale = 86400 / snapshot.duration;
-        const hours = Math.floor(snapshot.duration / 3600);
-        const minutes = String(Math.floor(snapshot.duration / 60) % 60).padStart(2, '0');
-        const duration = `${hours}h ${minutes}m`;
-        const eph = (3600 * snapshot.waves / snapshot.duration).toFixed(1);
+        const { duration, eph } = battleTiming(snapshot);
         const profit = summary.income - summary.cost.total;
         const profitMean = summary.expected - summary.cost.total;
         return {
@@ -564,17 +730,17 @@
         return node;
     }
 
-    function fillTeamChat(values, locale) {
+    function fillTeamChat(values, locale, format = readStorage(TEAM_FORMAT_KEY) ?? locale.summary, suffix = '') {
         const input = document.querySelector(CHAT_SELECTOR);
         if (!(input instanceof HTMLInputElement) || input.selectionStart === null || input.selectionEnd === null) return;
         let missing = false;
-        const format = readStorage(TEAM_FORMAT_KEY) ?? locale.summary;
-        const message = format.replace(TEAM_TOKENS, (token, key) => {
+        let message = format.replace(TEAM_TOKENS, (token, key) => {
             if (!Object.hasOwn(values, key)) return token;
             if (values[key] !== null) return values[key];
             missing = true;
             return token;
         }).replace(/[\r\n]+/g, ' ');
+        if (suffix) message = [message.trimEnd(), suffix].filter(Boolean).join(' ');
         if (missing) showNotice(locale.missing);
         const caret = input.selectionStart + message.length;
         nativeValueSetter.call(input, input.value.slice(0, input.selectionStart) + message + input.value.slice(input.selectionEnd));
@@ -791,8 +957,8 @@
         return list;
     }
 
-    function renderTeamPanel(panel, snapshot, card, locale, storage) {
-        card.replaceChildren(element('div', 'lll_div_cardTitle large', locale.title));
+    function renderTeamPanel(panel, snapshot, card, locale, storage, playerName = null) {
+        card.replaceChildren(element('div', 'lll_div_cardTitle large', playerName ?? locale.title));
         const data = clientData ??= readJson('initClientData', true);
         const price = data && teamPriceReader(storage, data);
         const summary = price && summarizeTeam(snapshot, data, price);
@@ -816,7 +982,10 @@
                 showNotice(locale.retry);
                 return;
             }
-            fillTeamChat({ ...values, ...readStats(panel) }, locale);
+            const shareValues = snapshot.period ? values : { ...values, ...readStats(panel) };
+            const format = playerName === null ? undefined
+                : readJson('lll_data')?.config?.battleDrop?.ui?.overviewMsgFmt ?? locale.personalFormat;
+            fillTeamChat(shareValues, locale, format, snapshot.period?.suffix);
         };
         table.addEventListener('click', share);
         table.addEventListener('dblclick', share);
@@ -826,42 +995,234 @@
         card.append(content);
     }
 
+    function recordingHint(locale) {
+        const hint = element('div', null, locale.recordingHint);
+        hint.style.cssText = 'display:flex;align-items:center;justify-content:center;gap:5px;'
+            + 'font-size:13px;line-height:1.5;color:#b2ceff;text-align:center;white-space:normal;';
+        const icon = element('span', null, 'i');
+        icon.setAttribute('aria-hidden', 'true');
+        icon.style.cssText = 'flex:none;width:13px;height:13px;box-sizing:border-box;border:1px solid currentColor;'
+            + 'border-radius:50%;font:bold 10px/11px Arial,sans-serif;user-select:none;';
+        hint.prepend(icon);
+        return hint;
+    }
+
+    function addPeriodPicker(toolbar, locale, onChange) {
+        const label = element('label', 'lll_label', `${locale.period} `);
+        const select = element('select', 'lll_input_select');
+        const addOption = (value, text) => {
+            const option = element('option', null, text);
+            option.value = value;
+            select.append(option);
+        };
+        addOption('0', locale.all);
+        for (let i = 1; i <= MAX_PERIOD_HOURS; i++) addOption(String(i), locale.recent(i));
+        addOption('custom', locale.custom);
+        select.value = '0';
+        label.append(select);
+
+        const custom = element('span');
+        custom.hidden = true;
+        const input = element('input', 'lll_input');
+        input.type = 'number';
+        input.min = '1';
+        input.max = String(MAX_PERIOD_HOURS);
+        input.step = 'any';
+        input.value = '1';
+        input.style.width = '65px';
+        input.setAttribute('aria-label', locale.hours);
+        input.title = locale.hours;
+        const apply = element('button', 'lll_btn', locale.apply);
+        apply.type = 'button';
+        apply.style.cssText = 'position:static;margin:0 0 0 5px;padding:4px 10px;background:var(--tab-button);';
+        function applyCustom() {
+            const hours = Number(input.value);
+            if (!Number.isFinite(hours) || hours < 1 || hours > MAX_PERIOD_HOURS) {
+                showNotice(locale.invalidHours);
+                input.focus();
+                return;
+            }
+            onChange(hours);
+        }
+        apply.addEventListener('click', applyCustom);
+        input.addEventListener('keydown', event => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            applyCustom();
+        });
+        select.addEventListener('change', () => {
+            custom.hidden = select.value !== 'custom';
+            if (custom.hidden) onChange(Number(select.value));
+            else input.focus();
+        });
+        custom.append(input, apply);
+        const hint = recordingHint(locale);
+        hint.style.flexBasis = '100%';
+        // Keep this full-width row out of the popup's intrinsic width calculation.
+        hint.style.contain = 'inline-size';
+        toolbar.append(label, custom, hint);
+    }
+
     function addTeamToggle(panel) {
-        if (panel.querySelector('[data-thulium-team-toggle]')) return;
+        if (panel.querySelector('[data-thulium-period-toolbar]')) return;
         const individuals = panel.firstElementChild;
-        if (!individuals || individuals.children.length < 2) return;
+        if (!individuals?.children.length) return;
         const snapshot = battle;
-        const roster = new Set([...individuals.querySelectorAll('.lll_div_cardTitle')].map(node => node.textContent.trim()));
-        const sameTeam = snapshot && roster.size === snapshot.players.length
-            && snapshot.players.every(player => roster.has(player?.character?.name));
-        const storage = readJson('lll_data');
-        const locale = teamLocale(storage);
+        const roster = [...individuals.querySelectorAll('.lll_div_cardTitle')].map(node => node.textContent.trim());
+        if (!recentLootEnabled && roster.length < 2) return;
+        const matchingBattle = snapshot && roster.length === snapshot.players.length
+            && snapshot.players.every(player => roster.includes(player?.character?.name));
+        const record = history?.runKey === snapshot?.runKey ? history : null;
+        const locale = teamLocale(readJson('lll_data'));
+        const toolbar = element('div');
+        toolbar.dataset.thuliumPeriodToolbar = '';
+        toolbar.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px 10px;margin-bottom:10px;';
         const toggle = element('button', 'lll_tab_btn', locale.show);
         toggle.type = 'button';
-        toggle.dataset.thuliumTeamToggle = '';
         toggle.setAttribute('aria-pressed', 'false');
-        toggle.style.cssText = 'display:block;margin:0 auto 10px;padding:4px 12px;border:1px solid var(--border);'
+        toggle.style.cssText = 'padding:4px 12px;border:1px solid var(--border);'
             + 'border-radius:5px;background:var(--tab-button);color:var(--card-title-text);font-size:14px;';
-        const card = element('div', 'lll_div_card');
-        card.style.cssText = 'width:fit-content;max-width:100%;box-sizing:border-box;';
-        card.hidden = true;
-        card.style.display = 'none';
+        if (roster.length > 1) toolbar.append(toggle);
+        const results = element('div');
+        results.dataset.thuliumPeriodResults = '';
         const individualDisplay = individuals.style.display;
-        toggle.addEventListener('click', () => {
-            const show = card.hidden;
-            individuals.hidden = show;
-            individuals.style.display = show ? 'none' : individualDisplay;
-            card.hidden = !show;
-            card.style.display = show ? 'flex' : 'none';
-            toggle.textContent = show ? locale.hide : locale.show;
-            toggle.setAttribute('aria-pressed', String(show));
-            if (show && !card.querySelector('table')) {
-                if (sameTeam && battle?.runKey === snapshot.runKey) renderTeamPanel(panel, snapshot, card, locale, readJson('lll_data'));
-                else card.replaceChildren(element('p', null, locale.retry));
+        let showTeam = false;
+        let periodHours = 0;
+        let renderId = 0;
+        const cache = new Map();
+
+        function render() {
+            const id = ++renderId;
+            const useExtension = showTeam || periodHours > 0;
+            individuals.hidden = useExtension;
+            individuals.style.display = useExtension ? 'none' : individualDisplay;
+            results.hidden = !useExtension;
+            toggle.textContent = showTeam ? locale.hide : locale.show;
+            toggle.setAttribute('aria-pressed', String(showTeam));
+            if (!useExtension) return;
+
+            function renderResults() {
+                if (id !== renderId) return;
+                if (!matchingBattle || battle?.runKey !== snapshot.runKey) {
+                    results.replaceChildren(element('p', null, locale.retry));
+                    return;
+                }
+                const key = `${periodHours}:${showTeam}`;
+                const existing = cache.get(key);
+                if (existing) {
+                    results.replaceChildren(existing);
+                    return;
+                }
+                const selected = periodHours ? recentBattle(snapshot, periodHours, record?.checkpoints.values() ?? []) : snapshot;
+                if (!selected) {
+                    results.replaceChildren(element('p', null, locale.periodUnavailable));
+                    return;
+                }
+
+                const content = element('div');
+                const period = periodHours ? describePeriod(selected, locale) : null;
+                if (period) {
+                    const status = element('div', null, period.details);
+                    status.style.cssText = 'margin-bottom:8px;text-align:center;font-size:14px;color:var(--card-title-text);'
+                        + 'font-variant-numeric:tabular-nums;line-height:1.5;';
+                    status.setAttribute('role', 'status');
+                    if (snapshot.start < snapshot.at - periodHours * HOUR_MS && periodHours * 3600 - selected.duration > 60) {
+                        const hint = element('div', null, locale.partialPeriod);
+                        hint.style.cssText = 'font-size:12px;color:#bcc3df;';
+                        status.append(hint);
+                    }
+                    content.append(status);
+                }
+                const cards = element('div');
+                cards.style.cssText = 'display:flex;gap:15px;';
+                const storage = readJson('lll_data');
+                const addCard = (players, playerName) => {
+                    const card = element('div', 'lll_div_card');
+                    card.style.cssText = 'width:fit-content;max-width:100%;box-sizing:border-box;';
+                    renderTeamPanel(panel, { ...selected, players, period, partySize: selected.players.length }, card,
+                        playerName === null ? locale : { ...locale, luck: locale.personalLuck }, storage, playerName);
+                    cards.append(card);
+                };
+                if (showTeam) addCard(selected.players, null);
+                else {
+                    for (const name of roster) {
+                        const player = selected.players.find(entry => entry.character.name === name);
+                        if (player) addCard([player], name);
+                    }
+                }
+                content.append(cards);
+                if (cards.querySelector('table')) cache.set(key, content);
+                results.replaceChildren(content);
             }
+            if (periodHours && record?.ready) {
+                results.replaceChildren();
+                record.ready.then(renderResults);
+            } else renderResults();
+        }
+        if (recentLootEnabled) addPeriodPicker(toolbar, locale, hours => {
+            if (periodHours !== hours) cache.clear();
+            periodHours = hours;
+            render();
         });
-        panel.prepend(toggle);
-        panel.append(card);
+        toggle.addEventListener('click', () => {
+            showTeam = !showTeam;
+            render();
+        });
+        panel.prepend(toolbar);
+        panel.append(results);
+        detachOverview.set(panel, () => {
+            ++renderId;
+            individuals.hidden = false;
+            individuals.style.display = individualDisplay;
+            toolbar.remove();
+            results.remove();
+        });
+        render();
+    }
+
+    function setRecentLootEnabled(enabled) {
+        if (enabled === recentLootEnabled) return;
+        recentLootEnabled = enabled;
+        if (!enabled) {
+            history = undefined;
+            historyDb?.then(db => db?.close());
+            historyDb = undefined;
+            lastCheckpointCleanupHour = undefined;
+        }
+        // The upstream popup can keep an inactive overview mounted, and another
+        // game tab may have changed this setting while the overview was open.
+        for (const panel of document.querySelectorAll(OVERVIEW_SELECTOR)) {
+            detachOverview.get(panel)?.();
+            detachOverview.delete(panel);
+            addTeamToggle(panel);
+        }
+        for (const input of document.querySelectorAll('[data-thulium-recent-loot]')) input.checked = enabled;
+    }
+
+    function addRecentLootSetting(panel, locale) {
+        const section = element('div', 'lll_separator');
+        section.style.paddingTop = '16px';
+        const row = element('label', 'lll_div_row');
+        row.style.cursor = 'pointer';
+        const checkbox = element('input', 'lll_input_checkbox');
+        checkbox.type = 'checkbox';
+        checkbox.dataset.thuliumRecentLoot = '';
+        checkbox.checked = recentLootEnabled;
+        checkbox.addEventListener('change', () => {
+            try {
+                if (checkbox.checked) localStorage.setItem(RECENT_LOOT_KEY, '1');
+                else localStorage.removeItem(RECENT_LOOT_KEY);
+            } catch { showNotice(locale.settingNotSaved); }
+            setRecentLootEnabled(checkbox.checked);
+        });
+        row.append(element('span', 'lll_label', locale.recentLoot), checkbox);
+        const hint = element('div', null, locale.recentLootHint);
+        hint.style.cssText = 'max-width:340px;white-space:pre-line;margin:7px auto 0;line-height:1.55;'
+            + 'font-size:13px;color:#bcc3df;text-align:center;text-wrap:balance;';
+        const reminder = recordingHint(locale);
+        reminder.style.marginTop = '6px';
+        section.append(row, hint, reminder);
+        panel.append(section);
     }
 
     function addTeamFormat(panel) {
@@ -887,6 +1248,7 @@
         });
         row.append(label, input);
         originalRow.after(row);
+        addRecentLootSetting(panel, locale);
     }
 
     function observeTeamUi() {
@@ -1014,6 +1376,9 @@
     document.addEventListener('click', prepareInsert, true);
     document.addEventListener('dblclick', prepareInsert, true);
     document.addEventListener('input', fillVariables, true);
+    if (typeof window !== 'undefined') window.addEventListener('storage', event => {
+        if (event.key === RECENT_LOOT_KEY || event.key === null) setRecentLootEnabled(readStorage(RECENT_LOOT_KEY) === '1');
+    });
     observeBattleData();
     observeTeamUi();
 })();
