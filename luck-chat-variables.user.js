@@ -2,7 +2,7 @@
 // @name         银河奶牛放置 - 康康运气消息扩展
 // @namespace    Thulium/mwi-luck-chat-variables
 // @author       Thulium
-// @version      0.3.0
+// @version      0.4.0
 // @license      MIT
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23424d8e%22%2F%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22white%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2232%22%20r%3D%2219%22%2F%3E%3Cpath%20d%3D%22M32%2020v12l10%206%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E
 // @description  为康康运气增加全队概览、最近 1～24 小时掉落统计和组队消息格式，支持分享 EPH 和战斗时长。需先安装康康运气－修复版。
@@ -249,41 +249,117 @@
         });
     }
 
+    const MIRROR_EQUIPMENT = new Set([
+        '/items/chimerical_quiver', '/items/sinister_cape', '/items/enchanted_cloak',
+        '/items/gatherer_cape', '/items/artificer_cape', '/items/culinary_cape', '/items/chance_cape',
+    ]);
+
+    // 0.2.6 stores raw quotes in lll_data. Rebuild the derived prices locally,
+    // using the same source as the individual cards, without changing that cache.
     function teamPriceReader(storage, client) {
         const market = storage?.marketData;
-        const official = readJson('marketItemValues', true)?.marketItemValues;
-        if (!Object.keys(market?.market ?? {}).length && !Object.keys(market?.serverValues ?? {}).length
-            && !Object.keys(official ?? {}).length) return null;
-        const config = storage?.config?.market;
-        const prices = new Map();
-        function marketQuote(hrid) {
-            const bidAsk = market?.market?.[hrid]?.[0];
-            const sides = [bidAsk?.ask, bidAsk?.bid].filter(value => Number.isFinite(value) && value > 0);
-            return sides.length ? sides.reduce((a, b) => a + b) / sides.length : 0;
+        const hasQuotes = Object.keys(market?.market ?? {}).length > 0;
+        const official = market?.serverValues ?? (hasQuotes ? null : readJson('marketItemValues', true)?.marketItemValues);
+        if (!hasQuotes && !Object.keys(official ?? {}).length) return null;
+        const config = storage?.config?.market ?? {};
+        const items = client.itemDetailMap ?? {};
+        const tokens = new Map();
+        const bag = '/items/bag_of_10_cowbells';
+        const positive = n => Number.isFinite(n) && n > 0 ? n : 0;
+        function quote(hrid) {
+            const entry = market?.market?.[hrid]?.[0];
+            const bid = positive(entry?.bid);
+            const ask = positive(entry?.ask);
+            return bid && ask ? (bid + ask) / 2 : bid || ask;
         }
-        function officialQuote(hrid) {
-            return market?.serverValues?.[hrid]?.[0] ?? official?.[hrid]?.[0];
-        }
-        function price(hrid) {
+        function ordinary(hrid, net) {
             if (hrid === '/items/coin') return 1;
-            if (prices.has(hrid)) return prices.get(hrid);
-            const cached = marketQuote(hrid);
-            let value = officialQuote(hrid);
-            if (hrid === '/items/cowbell') {
-                const bag = '/items/bag_of_10_cowbells';
-                const bagQuote = officialQuote(bag);
-                value = config?.computeNonTradable === false ? 0 : (bagQuote > 0 ? bagQuote : marketQuote(bag)) / 10;
-            } else if (client.openableLootDropMap?.[hrid] && hrid !== '/items/bag_of_10_cowbells' && cached > 0) {
-                value = cached;
-            } else if (!Number.isFinite(value) || value <= 0) {
-                value = cached || 3 * (market?.vendor?.[hrid] ?? client.itemDetailMap?.[hrid]?.sellPrice ?? 0);
-            }
-            const tax = hrid === '/items/bag_of_10_cowbells' ? config?.cowbellTaxRate ?? 0.18 : config?.taxRate ?? 0.04;
-            value = Math.floor(value * (config?.computeNetProfit === false ? 1 : 1 - tax));
-            prices.set(hrid, value);
-            return value;
+            const equipment = MIRROR_EQUIPMENT.has(hrid);
+            if (config.computeNonTradable === false && (equipment || hrid === '/items/cowbell')) return 0;
+            let value = positive(official?.[hrid]?.[0]);
+            if (!value && hrid === '/items/cowbell') value = (positive(official?.[bag]?.[0]) || quote(bag)) / 10;
+            if (!value && equipment) value = ordinary('/items/mirror_of_protection', false);
+            if (!value) value = tokens.get(hrid) || quote(hrid)
+                || 3 * positive(items[hrid]?.sellPrice ?? market?.vendor?.[hrid]);
+            if (!value) return null;
+            const tax = hrid === bag ? config.cowbellTaxRate ?? 0.18 : config.taxRate ?? 0.04;
+            return Math.floor(value * (net ? 1 - tax : 1));
         }
-        return price;
+
+        // Exchange values and key costs are always computed before tax.
+        for (const { itemHrid, costs } of Object.values(client.shopItemDetailMap ?? {})) {
+            if (!costs?.length) continue;
+            const value = ordinary(itemHrid, false) / costs.length;
+            for (const cost of costs) {
+                if (cost.itemHrid === '/items/coin' || !(cost.count > 0)) continue;
+                const perToken = value / cost.count;
+                if (perToken > (tokens.get(cost.itemHrid) ?? 0)) tokens.set(cost.itemHrid, perToken);
+            }
+        }
+        const chests = chestPrices(client, ordinary, tokens, config.computeNetProfit !== false);
+        const prices = new Map();
+        return hrid => {
+            if (!prices.has(hrid)) {
+                prices.set(hrid, chests.get(hrid) ?? ordinary(hrid, config.computeNetProfit !== false));
+            }
+            return prices.get(hrid);
+        };
+    }
+
+    function chestPrices(client, ordinary, tokens, net) {
+        const boxes = client.openableLootDropMap ?? {};
+        const items = client.itemDetailMap ?? {};
+        const entryKeys = new Map();
+        for (const { combatZoneInfo: zone } of Object.values(client.actionDetailMap ?? {})) {
+            if (!zone?.isDungeon) continue;
+            const dungeon = zone.dungeonInfo;
+            const guaranteed = dungeon?.rewardDropTable?.find(drop =>
+                drop.dropRate >= 1 && drop.minCount >= 1 && boxes[drop.itemHrid]);
+            if (guaranteed && dungeon.keyItemHrid) entryKeys.set(guaranteed.itemHrid, dungeon.keyItemHrid);
+        }
+        const rewards = Object.entries(boxes).map(([box, drops]) => ({
+            box, keys: [items[box]?.openKeyItemHrid, entryKeys.get(box)].filter(Boolean),
+            outputs: drops.map(item => [item.itemHrid, item.dropRate * (item.minCount + item.maxCount) / 2]),
+        }));
+        const names = new Map();
+        for (const [hrid, item] of Object.entries(items)) if (item?.name) names.set(item.name, hrid);
+        const shops = [
+            ['/items/task_token', client.taskShopItemDetailMap],
+            ['/items/labyrinth_token', client.labyrinthShopItemDetailMap],
+        ].map(([token, shop]) => [token, Object.values(shop ?? {})
+            .filter(item => item.cost?.itemHrid === token && item.cost.count > 0)
+            .map(item => [names.get(item.name) ?? item.itemHrid, item.cost.count])]);
+
+        // Nested boxes can contain one another. Iterate all boxes together, with
+        // token prices following gross box values, then apply tax to outputs only.
+        function calculate(afterTax) {
+            let values = new Map(rewards.map(({ box }) => [box, 0]));
+            for (let i = 0; i < 20; i++) {
+                const next = new Map();
+                let delta = 0;
+                for (const { box, keys, outputs } of rewards) {
+                    let value = 0;
+                    for (const [hrid, count] of outputs) value += count * (values.get(hrid) ?? ordinary(hrid, afterTax) ?? 0);
+                    for (const key of keys) value -= ordinary(key, false) ?? 0;
+                    next.set(box, value);
+                    delta = Math.max(delta, Math.abs(value - values.get(box)));
+                }
+                values = next;
+                if (!afterTax) {
+                    for (const [token, offers] of shops) {
+                        let best = 0;
+                        for (const [hrid, count] of offers) {
+                            if (hrid) best = Math.max(best, (values.get(hrid) ?? ordinary(hrid, false) ?? 0) / count);
+                        }
+                        if (best > 0) tokens.set(token, best);
+                    }
+                }
+                if (delta < 1e-6) break;
+            }
+            return values;
+        }
+        const gross = calculate(false);
+        return net ? calculate(true) : gross;
     }
 
     // Uniform quantity followed by probabilistic rounding to an integer. Interior
@@ -317,23 +393,28 @@
     }
 
     function teamBattleModel(snapshot, client, price) {
-        const zone = client.actionDetailMap?.[snapshot.action.actionHrid]?.combatZoneInfo;
-        const difficulty = snapshot.action.difficultyTier ?? 0;
+        const action = client.actionDetailMap?.[snapshot.action.actionHrid];
+        const zone = action?.combatZoneInfo;
         if (!zone || snapshot.players.some(player => !player?.combatDetails?.combatStats
             || !player.totalLootMap || typeof player.totalLootMap !== 'object')) return null;
+        const maxDifficulty = action.maxDifficulty ?? (zone.isDungeon ? 2 : 5);
+        const difficulty = Math.min(maxDifficulty, Math.max(0, Math.trunc(snapshot.action.difficultyTier) || 0));
+        const members = snapshot.partySize ?? snapshot.players.length;
+        const capacity = action.maxPartySize || (zone.isDungeon ? 5 : 1);
+        const partySize = Math.max(1, Math.min(capacity, members));
+        const share = (zone.isDungeon ? capacity : 1) / partySize;
 
         const itemDrops = (table, isRare = false) => table.flatMap(item => {
-            const unitPrice = price(item.itemHrid);
+            const unitPrice = price(item.itemHrid) ?? 0;
+            const baseRate = item.dropRate + difficulty * (item.dropRatePerDifficultyTier ?? 0);
             return snapshot.players.map(player => {
                 const stats = player.combatDetails.combatStats;
-                const countMultiplier = (1 + (stats.combatDropQuantity || 0)) / (snapshot.partySize ?? snapshot.players.length)
-                    * (zone.isDungeon ? 5 : 1);
-                const rateMultiplier = 1 + ((isRare ? stats.combatRareFind : stats.combatDropRate) || 0);
-                const rate = Math.min(1, Math.max(0, (item.dropRate + difficulty * (item.dropRatePerDifficultyTier || 0))
-                    * (1 + difficulty * 0.1) * rateMultiplier));
+                const countMultiplier = (1 + (stats.combatDropQuantity ?? 0)) * share;
+                const bonus = (item.isRare ?? isRare) ? stats.combatRareFind : stats.combatDropRate;
+                const rate = Math.min(1, Math.max(0, baseRate * (1 + difficulty * 0.2) * (1 + (bonus ?? 0))));
                 const ranges = quantityRanges(item.minCount * countMultiplier, item.maxCount * countMultiplier, rate);
-                const meanCount = ranges.reduce((sum, range) => sum + range.mass * (range.first + range.last) / 2, 0);
-                return { hrid: item.itemHrid, unitPrice, ranges, meanCount };
+                const meanCount = rate * (item.minCount + item.maxCount) * countMultiplier / 2;
+                return { hrid: item.itemHrid, unitPrice, ranges, meanCount, guaranteed: rate === 1 };
             });
         });
 
@@ -349,7 +430,7 @@
         if (zone.isDungeon) {
             if (!zone.dungeonInfo?.rewardDropTable) return null;
             monsters.set('dungeon', itemDrops(zone.dungeonInfo.rewardDropTable));
-            return { monsters, bosses: ['dungeon'], bossCount: snapshot.waves, normalCount: 0, states: [] };
+            return { isDungeon: true, monsters, bosses: ['dungeon'], bossCount: snapshot.waves, normalCount: 0, states: [] };
         }
 
         const fight = zone.fightInfo;
@@ -357,7 +438,7 @@
         if (!spawn?.spawns?.length) return null;
         const totalRate = spawn.spawns.reduce((sum, monster) => sum + monster.rate, 0);
         if (!(totalRate > 0)) return null;
-        const bosses = (fight.bossSpawns ?? []).map(monster => monster.combatMonsterHrid);
+        const bosses = [...new Set((fight.bossSpawns ?? []).map(monster => monster.combatMonsterHrid))];
         for (const hrid of [...bosses, ...spawn.spawns.map(monster => monster.combatMonsterHrid)]) {
             if (!addMonster(hrid)) return null;
         }
@@ -395,6 +476,7 @@
         for (const [hrid, rolls] of model.monsters) {
             let mean = 0;
             let variance = 0;
+            let min = 0;
             let max = 0;
             for (const roll of rolls) {
                 const p = roll.unitPrice;
@@ -406,26 +488,31 @@
                 }, 0);
                 mean += roll.meanCount * p;
                 variance += Math.max(0, e2 - roll.meanCount ** 2) * p ** 2;
-                max += Math.max(0, ...roll.ranges.map(range => range.last)) * p;
+                const low = roll.guaranteed && roll.ranges.length ? Math.min(...roll.ranges.map(range => range.first)) : 0;
+                const high = Math.max(0, ...roll.ranges.map(range => range.last));
+                min += Math.min(low * p, high * p);
+                max += Math.max(low * p, high * p);
             }
-            monsters.set(hrid, { mean, variance, max });
+            monsters.set(hrid, { mean, variance, min, max });
         }
         const wave = [];
         for (const state of model.states) {
             let mean = 0;
             let second = 0;
-            let max = 0;
+            let min = state.stop > 0 ? 0 : Infinity;
+            let max = state.stop > 0 ? 0 : -Infinity;
             for (const edge of state.edges) {
                 const monster = monsters.get(edge.hrid);
                 const child = wave[edge.child];
                 const combined = child.mean + monster.mean;
                 mean += edge.probability * combined;
                 second += edge.probability * (child.variance + monster.variance + combined ** 2);
+                min = Math.min(min, child.min + monster.min);
                 max = Math.max(max, child.max + monster.max);
             }
-            wave.push({ mean, variance: Math.max(0, second - mean ** 2), max });
+            wave.push({ mean, variance: Math.max(0, second - mean ** 2), min, max });
         }
-        const normal = wave.at(-1) ?? { mean: 0, variance: 0, max: 0 };
+        const normal = wave.at(-1) ?? { mean: 0, variance: 0, min: 0, max: 0 };
         const wavesByMonster = new Map();
         const visits = Array(wave.length).fill(0);
         if (wave.length) visits[wave.length - 1] = model.normalCount;
@@ -437,11 +524,12 @@
             }
         }
         const totals = { mean: normal.mean * model.normalCount, variance: normal.variance * model.normalCount,
-            max: normal.max * model.normalCount };
+            min: normal.min * model.normalCount, max: normal.max * model.normalCount };
         for (const hrid of model.bosses) {
             const boss = monsters.get(hrid);
             totals.mean += boss.mean * model.bossCount;
             totals.variance += boss.variance * model.bossCount;
+            totals.min += boss.min * model.bossCount;
             totals.max += boss.max * model.bossCount;
             wavesByMonster.set(hrid, (wavesByMonster.get(hrid) ?? 0) + model.bossCount);
         }
@@ -515,6 +603,10 @@
     }
 
     function teamPercentile(model, moments, income) {
+        if (income < moments.min - 1e-7) return 0;
+        // 0.2.6 uses an inclusive upper endpoint for dungeon rewards, including
+        // a full party with no random drops and thus a single possible payout.
+        if (model.isDungeon && income >= moments.max - 1e-7) return 1;
         if (income > moments.max + 1e-7) return 1;
         if (moments.variance === 0) {
             const difference = income - moments.mean;
@@ -525,7 +617,9 @@
         // Use unit bins for small integer-valued supports. Otherwise balance
         // resolution against the upper tail, and leave space before the first bin.
         const upper = Math.max(income, Math.min(moments.max, moments.mean + 32 * Math.sqrt(moments.variance)));
-        const priceStep = Math.max(1, upper / (n * 0.8));
+        // Translate the support before sampling: entry keys can make a chest
+        // negative, and a large guaranteed payout must not drown out rare drops.
+        const priceStep = Math.max(1, (upper - moments.min) / (n * 0.8));
         const pad = 8;
         const real = new Float64Array(n);
         const imag = new Float64Array(n);
@@ -561,7 +655,7 @@
                 for (const hrid of model.bosses) boss = complexProduct(boss, monsterValues.get(hrid));
                 total = complexProduct(total, complexPower(boss, model.bossCount));
             }
-            const offset = 2 * Math.PI * i * pad / n;
+            const offset = 2 * Math.PI * i * pad / n - frequency * moments.min;
             const [re, im] = complexProduct(total, [Math.cos(offset), Math.sin(offset)]);
             // A smooth window limits ringing for off-grid prices. Integer grid
             // values use the unfiltered transform to preserve discrete ties.
@@ -570,7 +664,7 @@
             if (i < n / 2) { imag[i] = weight * im; imag[n - i] = -weight * im; }
         }
         fftRealPart(real, imag);
-        const position = income / priceStep + pad;
+        const position = (income - moments.min) / priceStep + pad;
         let mass = 0;
         let below = 0;
         for (let i = 0; i < n; i++) {
@@ -589,7 +683,7 @@
             const food = edible?.[player.character?.name]?.Food_Data?.Statistics;
             if (food?.Time > 0 && food.Food) {
                 for (const [hrid, count] of Object.entries(food.Food)) {
-                    if (Number.isFinite(count) && count > 0) rate += count * (price(hrid) || 500) / food.Time;
+                    if (Number.isFinite(count) && count > 0) rate += count * (price(hrid) ?? 500) / food.Time;
                 }
                 continue;
             }
@@ -598,8 +692,8 @@
                 const hrid = food?.itemHrid;
                 if (typeof hrid !== 'string') continue;
                 const stats = player.combatDetails.combatStats;
-                if (hrid.endsWith('_coffee')) rate += (price(hrid) || 500) * (1 + (stats.drinkConcentration || 0)) / 300;
-                else if (/(?:donut|cake)$/.test(hrid)) rate += (price(hrid) || 500) / 60;
+                if (hrid.endsWith('_coffee')) rate += (price(hrid) ?? 500) * (1 + (stats.drinkConcentration || 0)) / 300;
+                else if (/(?:donut|cake|gummy|yogurt)$/.test(hrid)) rate += (price(hrid) ?? 500) / 60;
             }
         }
         return { total: rate * snapshot.duration, estimated };
@@ -613,7 +707,7 @@
         for (const player of snapshot.players) {
             for (const item of Object.values(player.totalLootMap)) {
                 if (!item?.itemHrid || !Number.isFinite(item.count) || item.count <= 0) continue;
-                const entry = drops.get(item.itemHrid) ?? { count: 0, expected: 0, price: price(item.itemHrid) };
+                const entry = drops.get(item.itemHrid) ?? { count: 0, expected: 0, price: price(item.itemHrid) ?? 0 };
                 entry.count += item.count;
                 income += entry.price * item.count;
                 drops.set(item.itemHrid, entry);
@@ -630,7 +724,7 @@
             show: '切换到全队', hide: '返回队员概览', title: '全队', format: '组队消息格式',
             summary: '全队总计价值: {income}   全队每天收入: {income.daily}/d   全队期望日入: {income.daily.mean}/d   全队运气: {luck}',
             income: '总计价值', mean: '期望', incomeMean: '期望产值', stddev: '标准差', daily: '每天收入', dailyMean: '期望日入',
-            profit: '每天利润', profitMean: '期望日利', luck: '全队运气', luckHint: '全队总掉落价值的估算分位',
+            profit: '每天利润', profitMean: '期望日利', luck: '全队运气', luckHint: '全队总掉落价值在本队收益分布中的百分位，不能直接相加队员运气',
             xp: '经验', xpTotal: '总计经验', deaths: '死亡次数',
             skills: { attack: '攻击', defense: '防御', intelligence: '智力', melee: '近战', stamina: '耐力', magic: '魔法', ranged: '远程' },
             more: '显示全部掉落',
@@ -644,7 +738,7 @@
             periodDetails: (start, duration, eph) => `${start} 至今 · ${duration} · ${eph} EPH`,
             periodSuffix: (start, hours, minutes) => `【统计时段：${start} 至今，共计${hours}小时${minutes}分钟】`,
             partialPeriod: '记录未覆盖整个所选时段',
-            personalLuck: '当前运气',
+            personalLuck: '当前运气', personalLuckHint: '个人掉落价值在该队员收益分布中的百分位',
             personalFormat: '总计价值: {income}   每天收入: {income.daily}/d   期望日入: {income.daily.mean}/d   当前运气: {luck}',
             retry: '暂未取得完整的组队战斗或市场数据。请等下一场战斗并重新打开概览。',
             empty: '这轮战斗还没有掉落。', click: 'Ctrl + 单击统计表可填入聊天框', double: '双击统计表可填入聊天框',
@@ -654,7 +748,7 @@
             show: 'Show team overview', hide: 'Show individual overview', title: 'Team', format: 'Team message format',
             summary: 'Team income: {income}   Team daily income: {income.daily}/d   Expected team daily income: {income.daily.mean}/d   Team luck: {luck}',
             income: 'Income', mean: 'mean', incomeMean: 'E[income]', stddev: 'std. dev.', daily: 'Daily Income', dailyMean: 'E[daily income]',
-            profit: 'Daily Profit', profitMean: 'E[daily profit]', luck: 'Team Luck', luckHint: 'Estimated percentile of total team loot value',
+            profit: 'Daily Profit', profitMean: 'E[daily profit]', luck: 'Team Luck', luckHint: 'Percentile of total team loot value. Individual percentiles do not add up.',
             xp: ' EXP', xpTotal: 'Total EXP', deaths: 'Death Count',
             more: 'Show all drops',
             recentLoot: 'Track recent loot',
@@ -667,7 +761,7 @@
             periodDetails: (start, duration, eph) => `Since ${start} · ${duration} · ${eph} EPH`,
             periodSuffix: (start, hours, minutes) => `[Period: ${start} to now, ${hours}h ${minutes}m total]`,
             partialPeriod: 'Records cover only part of this period',
-            personalLuck: 'Luck',
+            personalLuck: 'Luck', personalLuckHint: 'Percentile of this player’s loot value',
             personalFormat: 'Income: {income}   Daily Income: {income.daily}/d   Expected Daily Income: {income.daily.mean}/d   Luck: {luck}',
             retry: 'Team battle or market data is unavailable. Wait for the next battle and reopen the overview.',
             empty: 'No loot in this run yet.', click: 'Ctrl-click the table to fill the chat box', double: 'Double-click the table to fill the chat box',
@@ -957,17 +1051,14 @@
         return list;
     }
 
-    function renderTeamPanel(panel, snapshot, card, locale, storage, playerName = null) {
+    function renderTeamPanel(panel, snapshot, card, locale, config, data, price, playerName = null) {
         card.replaceChildren(element('div', 'lll_div_cardTitle large', playerName ?? locale.title));
-        const data = clientData ??= readJson('initClientData', true);
-        const price = data && teamPriceReader(storage, data);
         const summary = price && summarizeTeam(snapshot, data, price);
         if (!summary) {
             card.append(element('p', null, locale.retry));
             return;
         }
         const values = teamValues(summary, snapshot);
-        const config = storage?.config?.battleDrop?.ui;
         const table = teamOverviewTable(summary, values, snapshot, locale, config);
         const chatGesture = ui => ui?.overviewInsertToChatAction ?? (window.innerWidth < 768 ? 'doubleClick' : 'ctrlClick');
         const action = chatGesture(config);
@@ -1073,7 +1164,12 @@
         const matchingBattle = snapshot && roster.length === snapshot.players.length
             && snapshot.players.every(player => roster.includes(player?.character?.name));
         const record = history?.runKey === snapshot?.runKey ? history : null;
-        const locale = teamLocale(readJson('lll_data'));
+        // Pin the raw prices when the upstream player cards are built. A quote
+        // update between opening the popup and switching views must not reprice it.
+        const storage = readJson('lll_data');
+        const locale = teamLocale(storage);
+        const config = storage?.config?.battleDrop?.ui;
+        let price;
         const toolbar = element('div');
         toolbar.dataset.thuliumPeriodToolbar = '';
         toolbar.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px 10px;margin-bottom:10px;';
@@ -1135,12 +1231,14 @@
                 }
                 const cards = element('div');
                 cards.style.cssText = 'display:flex;gap:15px;';
-                const storage = readJson('lll_data');
+                const data = clientData ??= readJson('initClientData', true);
+                if (data) price ??= teamPriceReader(storage, data);
                 const addCard = (players, playerName) => {
                     const card = element('div', 'lll_div_card');
                     card.style.cssText = 'width:fit-content;max-width:100%;box-sizing:border-box;';
                     renderTeamPanel(panel, { ...selected, players, period, partySize: selected.players.length }, card,
-                        playerName === null ? locale : { ...locale, luck: locale.personalLuck }, storage, playerName);
+                        playerName === null ? locale : { ...locale, luck: locale.personalLuck, luckHint: locale.personalLuckHint },
+                        config, data, price, playerName);
                     cards.append(card);
                 };
                 if (showTeam) addCard(selected.players, null);

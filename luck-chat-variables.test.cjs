@@ -268,7 +268,7 @@ function battleFixture(players, waves = 1) {
     const snapshot = { action, players, waves, duration: 3600 };
     const spawn = { maxSpawnCount: 1, maxTotalStrength: 1,
         spawns: [{ combatMonsterHrid: 'big', strength: 1, rate: 1 }] };
-    const client = { actionDetailMap: { [fightHrid]: { combatZoneInfo: { fightInfo: { randomSpawnInfo: spawn } } } },
+    const client = { actionDetailMap: { [fightHrid]: { maxPartySize: 5, combatZoneInfo: { fightInfo: { randomSpawnInfo: spawn } } } },
         combatMonsterDetailMap: { big: { dropTable: [{ itemHrid: coin, minCount: 2, maxCount: 2, dropRate: 0.5 }] },
             small: { dropTable: [] } } };
     return { snapshot, client, spawn };
@@ -289,6 +289,153 @@ test('combines team loot and gear-adjusted drop rolls into a discrete percentile
     close(stats.stddev, Math.sqrt(0.4375));
     // 0 has mass 1/8 and 1 has mass 1/2. Use the midpoint of the tie.
     close(stats.luck, 0.375);
+});
+
+test('three-player revenue, expectations and daily values agree with individual calculations at T3', () => {
+    const { team } = setup();
+    const hide = '/items/dragon_hide';
+    const book = '/items/book';
+    const players = [
+        fighter('A', 200, { combatDropRate: 0.25, combatRareFind: 0.5 }),
+        fighter('B', 150, { combatDropQuantity: 0.2 }),
+        fighter('C', 100, { combatDropRate: 0.5, combatRareFind: 1 }),
+    ];
+    for (const [i, player] of players.entries()) {
+        player.totalLootMap[hide] = { itemHrid: hide, count: 4 + i };
+        if (i === 1) player.totalLootMap[book] = { itemHrid: book, count: 1 };
+    }
+    const { snapshot, client } = battleFixture(players, 10);
+    snapshot.duration = 7200;
+    snapshot.action.difficultyTier = 3;
+    Object.assign(client.actionDetailMap[fightHrid], { maxPartySize: 5, maxDifficulty: 5 });
+    client.combatMonsterDetailMap.big = {
+        dropTable: [
+            { itemHrid: coin, minCount: 30, maxCount: 60, dropRate: 1 },
+            { itemHrid: hide, minCount: 3, maxCount: 3, dropRate: 0.17, dropRatePerDifficultyTier: 0.01 },
+        ],
+        rareDropTable: [{ itemHrid: book, minCount: 3, maxCount: 3, dropRate: 0.05 }],
+    };
+    const price = team.teamPriceReader({ marketData: {
+        serverValues: { [hide]: { 0: 100 }, [book]: { 0: 1000 } },
+        market: { [hide]: { 0: { bid: 35, ask: 45 } } },
+    } }, client);
+    // T3 multiplier 1.6. Player B gets 1.2 times the quantity, and the
+    // different common and rare bonuses apply only to A and C.
+    const actual = [200 + 4 * 96, 150 + 5 * 96 + 960, 100 + 6 * 96];
+    const expected = [150 + 4 * 96 + 1.2 * 960, 180 + 3.84 * 96 + 0.96 * 960, 150 + 4.8 * 96 + 1.6 * 960];
+    const summary = team.summarizeTeam(snapshot, client, price);
+    const sum = values => values.reduce((total, value) => total + value, 0);
+    close(summary.income, sum(actual));
+    close(summary.expected, sum(expected));
+    close(summary.drops.get(hide).expected, 12.64);
+    close(summary.drops.get(book).expected, 3.76);
+    for (const [i, player] of players.entries()) {
+        const individual = team.summarizeTeam({ ...snapshot, players: [player], partySize: 3 }, client, price);
+        close(individual.income, actual[i]);
+        close(individual.expected, expected[i]);
+    }
+    const values = team.teamValues(summary, snapshot);
+    assert.equal(values['income.daily'], '34.2K');
+    assert.equal(values['income.daily.mean'], '63.64K'); // 5303.04 × 12 = 63636.48
+});
+
+test('uses the map difficulty and party limits, including gated and guaranteed dungeon rewards', () => {
+    const { team } = setup();
+    const { snapshot, client } = battleFixture([fighter('A', 1), fighter('B', 1)]);
+    const rune = '/items/rune';
+    const zone = { isDungeon: true, dungeonInfo: { rewardDropTable: [
+        { itemHrid: coin, minCount: 1, maxCount: 1, dropRate: 1 },
+        { itemHrid: rune, minCount: 1, maxCount: 1, dropRate: -0.1, dropRatePerDifficultyTier: 0.1 },
+    ] } };
+    client.actionDetailMap[fightHrid] = { combatZoneInfo: zone, maxPartySize: 3, maxDifficulty: 2 };
+    snapshot.action.difficultyTier = 1;
+    const summarize = () => team.summarizeTeam(snapshot, client, () => 1);
+    close(summarize().drops.get(rune).expected, 0);
+    snapshot.action.difficultyTier = 8;
+    const stats = summarize();
+    close(stats.drops.get(coin).expected, 3);
+    close(stats.drops.get(rune).expected, 3 * 0.1 * 1.4);
+    close(stats.expected, 3.42);
+});
+
+test('prices the contents of nested boxes and deducts untaxed keys once, only on the guaranteed box', () => {
+    const { team } = setup();
+    const chest = '/items/chest', extra = '/items/extra', key = '/items/key', entry = '/items/entry', loot = '/items/loot';
+    const marketData = { serverValues: { [key]: { 0: 50 }, [entry]: { 0: 100 }, [chest]: { 0: 99999 } },
+        market: { [chest]: { 0: { ask: 500 } }, [loot]: { 0: { ask: 110, bid: 90 } } } };
+    const client = {
+        itemDetailMap: { [chest]: { openKeyItemHrid: key }, [extra]: { openKeyItemHrid: key } },
+        actionDetailMap: { [fightHrid]: { combatZoneInfo: { isDungeon: true, dungeonInfo: {
+            keyItemHrid: entry, rewardDropTable: [
+                { itemHrid: extra, minCount: 1, dropRate: 0.1 }, { itemHrid: chest, minCount: 1, dropRate: 1 },
+            ],
+        } } } },
+        openableLootDropMap: {
+            [chest]: [{ itemHrid: loot, minCount: 2, maxCount: 4, dropRate: 1 }],
+            [extra]: [{ itemHrid: chest, minCount: 1, maxCount: 1, dropRate: 0.5 }],
+        },
+    };
+    const net = team.teamPriceReader({ marketData }, client);
+    const gross = team.teamPriceReader({ marketData, config: { market: { computeNetProfit: false } } }, client);
+    close(net(chest), 3 * 96 - 50 - 100);
+    close(net(extra), (3 * 96 - 50 - 100) / 2 - 50);
+    close(gross(chest), 150);
+    close(gross(extra), 25);
+    assert.equal(marketData.market[chest][0].ask, 500);
+});
+
+test('matches cached source quotes, special equipment, shop currencies and non-tradable settings', () => {
+    const { team } = setup({ storage: { marketItemValues: JSON.stringify({ marketItemValues: { '/items/b': { 0: 999 } } }) } });
+    const token = '/items/task_token', box = '/items/gift', cape = '/items/sinister_cape';
+    const cowbell = '/items/cowbell', bag = '/items/bag_of_10_cowbells';
+    const client = {
+        itemDetailMap: { [box]: { name: 'Gift' }, '/items/c': { sellPrice: 25 } },
+        shopItemDetailMap: { item: { itemHrid: '/items/b', costs: [{ itemHrid: '/items/mark', count: 2 }] } },
+        taskShopItemDetailMap: { gift: { name: 'Gift', cost: { itemHrid: token, count: 4 } } },
+        openableLootDropMap: {
+            [box]: [{ itemHrid: coin, minCount: 120, maxCount: 120, dropRate: 1 }],
+            [bag]: [{ itemHrid: cowbell, minCount: 10, maxCount: 10, dropRate: 1 }],
+        },
+    };
+    const marketData = { serverValues: { '/items/mirror_of_protection': { 0: 500 }, [bag]: { 0: 1000 } },
+        market: { '/items/b': { 0: { ask: 200, bid: -1 } } } };
+    const price = team.teamPriceReader({ marketData }, client);
+    assert.equal(price('/items/b'), 192);
+    assert.equal(price('/items/c'), 72);
+    assert.equal(price('/items/mark'), 96);
+    assert.equal(price(token), 28);
+    assert.equal(price(cape), 480);
+    assert.equal(price(cowbell), 96);
+    assert.equal(price(bag), 960);
+    marketData.serverValues[cape] = { 0: 700 };
+    marketData.serverValues[cowbell] = { 0: 150 };
+    const disabled = team.teamPriceReader({ marketData, config: { market: { computeNonTradable: false } } }, client);
+    assert.equal(disabled(cape), 0);
+    assert.equal(disabled(cowbell), 0);
+    assert.equal(disabled(bag), 0);
+    assert.equal(disabled(coin), 1);
+});
+
+test('handles negative chest values and a large fixed reward alongside small random drops', () => {
+    const { team } = setup();
+    const { snapshot, client } = battleFixture([fighter('A', 0)]);
+    const box = '/items/box';
+    snapshot.players[0].totalLootMap[box] = { itemHrid: box, count: 1 };
+    client.actionDetailMap[fightHrid] = { maxPartySize: 1, combatZoneInfo: { isDungeon: true,
+        dungeonInfo: { rewardDropTable: [
+            { itemHrid: box, minCount: 1, maxCount: 1, dropRate: 1 },
+            { itemHrid: coin, minCount: 1, maxCount: 1, dropRate: 0.5 },
+        ] } } };
+    for (const fixed of [-2000000, 2000000]) {
+        const stats = team.summarizeTeam(snapshot, client, hrid => hrid === box ? fixed : 1);
+        close(stats.expected, fixed + 0.5);
+        close(stats.luck, 0.25, 1e-5);
+    }
+    client.actionDetailMap[fightHrid].combatZoneInfo.dungeonInfo.rewardDropTable.pop();
+    const fixed = team.summarizeTeam(snapshot, client, () => -50);
+    assert.equal(fixed.income, -50);
+    assert.equal(fixed.expected, -50);
+    assert.equal(fixed.luck, 1);
 });
 
 test('treats a monster roster as shared by all members of a wave', () => {
@@ -438,6 +585,42 @@ test('keeps the original solo panel and team switch without recording or opening
     toolbar.firstElementChild.click();
     group.querySelector('table').click({ type: 'click', ctrlKey: true });
     assert.equal(env.input.value, '组队 2 87.50%');
+});
+
+test('a popup uses the prices from when the player cards opened, including recent views and chat', async () => {
+    const { env, makeNode, storage, settings, emitBattle, battleMessage } = overviewFixture();
+    const gem = '/items/gem';
+    const players = battleMessage.players;
+    players[0].totalLootMap[gem] = { itemHrid: gem, count: 1 };
+    emitBattle({ ...battleMessage, players });
+    const open = () => {
+        const panel = makeNode('div', [makeNode('div', [{ textContent: 'A' }, { textContent: 'B' }])]);
+        env.team.addTeamToggle(panel);
+        return panel;
+    };
+    const share = panel => {
+        env.input.setSelectionRange(0, env.input.value.length);
+        panel.querySelector('table').click({ type: 'click', ctrlKey: true });
+        return env.input.value;
+    };
+    settings.marketData.serverValues = { [gem]: { 0: 100 } };
+    storage.lll_data = JSON.stringify(settings);
+    const panel = open();
+    settings.marketData.serverValues[gem][0] = 200;
+    storage.lll_data = JSON.stringify(settings);
+    const [toggle, period] = panel.firstElementChild.children;
+    toggle.click();
+    assert.match(share(panel), /^组队 98 /);
+    period.firstElementChild.value = '2';
+    period.firstElementChild.change();
+    await env.team.getHistory().ready;
+    assert.match(share(panel), /^组队 98 .*【统计时段/);
+    toggle.click();
+    await env.team.getHistory().ready;
+    assert.match(share(panel), /^个人 97 /);
+    const reopened = open();
+    reopened.firstElementChild.firstElementChild.click();
+    assert.match(share(reopened), /^组队 194 /);
 });
 
 test('restarting on the same map with the same team isolates loot even when the action ID is reused', async () => {
